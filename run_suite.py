@@ -10,7 +10,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from amep_verify import run_packet_text, load_js_json, js_stringify, canon
 
-REPO = os.environ.get("AMEP_REPO", os.path.join(os.path.dirname(os.path.abspath(__file__)), "amep"))
+REPO = os.path.join(os.path.dirname(os.path.abspath(__file__)), "repo")
 VECTORS = os.path.join(REPO, "vectors")
 
 
@@ -57,10 +57,12 @@ def main():
                     "verdict": {"outcome": verdict["outcome"],
                                 "invariant": verdict["invariant"],
                                 "blame": verdict["blame"], "gaps": verdict["gaps"]},
-                    "results": [{k: r[k] for k in ("id", "outcome", "invariant", "blame", "gaps")}
+                    "results": [{k: r[k] for k in ("id", "outcome", "invariant", "blame", "gaps")
+                                 if k in r} | ({"within_window": r["within_window"]}
+                                               if "within_window" in r else {})
                                 for r in verdict["results"]],
                     "verifier": {"name": "zambo-amep-verify (independent, from spec text)",
-                                 "version": "0.1.0"},
+                                 "version": "0.2.0"},
                 },
             },
         }
@@ -70,14 +72,16 @@ def main():
                 "vector": record["vector"],
                 "expect": expect,
                 "got": got,
-                "results": [{k: r[k] for k in ("id", "outcome", "invariant", "reason")}
+                "results": [{k: r[k] for k in ("id", "outcome", "invariant", "reason")
+                             if k in r} | ({"within_window": r["within_window"]}
+                                           if "within_window" in r else {})
                             for r in verdict["results"]],
             })
     suite_sha = hashlib.sha256("\n".join(suite_lines).encode("utf-8")).hexdigest()
     npass = sum(1 for r in results if r["pass"])
     out = {
         "implementation": {"name": "zambo-amep-verify (independent, from spec text)",
-                           "version": "0.1.0", "language": "Python (stdlib only)"},
+                           "version": "0.2.0", "language": "Python (stdlib only)"},
         "suite": {"name": "vectors/", "files": len(results),
                   "sha256_of_file_hashes": suite_sha},
         "passed": npass,

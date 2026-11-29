@@ -457,7 +457,7 @@ ROLES = {"mandate": {"issuer"}, "revocation": {"issuer"}, "status": {"issuer"},
          "call_statement": {"observer"}}
 KNOWN_CLAIM_KEYS = {"actions", "resources", "grants", "data", "ceiling",
                     "exp", "nbf", "purpose", "deny_actions", "deny_resources",
-                    "depth", "budget", "limits"}
+                    "depth", "budget", "limits", "audiences"}
 KNOWN_LIMIT_KEYS = {"unit", "per_effect", "per_call", "per_period",
                     "period", "counted_by", "actions"}
 FLOW_RE = re.compile(r"^[a-z_]+->[a-z_]+$")
@@ -609,10 +609,21 @@ def parse_claims(c, version03):
         if not isinstance(c["limits"], list):
             raise Malformed("limits malformed")
         limits = [parse_limit(x, version03) for x in c["limits"]]
+    # Audiences (5.3, v0.3.2): an AMEP 0.3 member; in an unversioned
+    # packet it is malformed, as for grants, because a v0.2 verifier
+    # would ignore it and widen authority.
+    audiences = None
+    if "audiences" in c:
+        if not version03:
+            raise Malformed("audiences in a packet that is not amep_version 0.3")
+        if not _is_str_list(c["audiences"]):
+            raise Malformed("audiences malformed")
+        audiences = list(c["audiences"])
     return {"grants": grants, "data": set(data), "ceiling": ceiling,
             "exp": exp, "nbf": nbf, "purpose": purpose,
             "deny_actions": list(deny_a), "deny_resources": list(deny_r),
-            "depth": depth, "budget": budget, "limits": limits}
+            "depth": depth, "budget": budget, "limits": limits,
+            "audiences": audiences}
 
 
 def claims_subset(child, parent):
@@ -636,6 +647,14 @@ def claims_subset(child, parent):
         return False
     if parent["purpose"] is not None and child["purpose"] != parent["purpose"]:
         return False
+    # Audiences (5.3): a delegation under a parent with audiences MUST
+    # carry audiences within the parent's.
+    if parent["audiences"] is not None:
+        if child["audiences"] is None:
+            return False
+        for a in child["audiences"]:
+            if not any(pat_subsumed(a, pa) for pa in parent["audiences"]):
+                return False
     for dp in parent["deny_actions"]:
         if not any(pat_subsumed(dp, dc) for dc in child["deny_actions"]):
             return False
@@ -683,16 +702,28 @@ def claims_meet(c1, c2):
         nbf = c1["nbf"]
     else:
         nbf = max(c1["nbf"], c2["nbf"])
+    # Audiences meet (5.3): along a chain the effective audiences are
+    # the intersection; an absent member means any audience.
+    if c1["audiences"] is None:
+        audiences = c2["audiences"]
+    elif c2["audiences"] is None:
+        audiences = c1["audiences"]
+    else:
+        audiences = [p for p in c1["audiences"]
+                     if any(pat_subsumed(p, q) for q in c2["audiences"])]
     return {"grants": grants, "data": c1["data"] & c2["data"],
             "ceiling": ceiling, "exp": exp, "nbf": nbf,
             "purpose": c1["purpose"] if c1["purpose"] is not None else c2["purpose"],
             "deny_actions": list(dict.fromkeys(c1["deny_actions"] + c2["deny_actions"])),
             "deny_resources": list(dict.fromkeys(c1["deny_resources"] + c2["deny_resources"])),
-            "depth": None, "budget": None, "limits": []}
+            "depth": None, "budget": None, "limits": [], "audiences": audiences}
 
 
-def satisfaction_fail(x, C, x_t):
-    """Spec 7.4 in order. Returns None, 'scope' (I2) or 'released' (I5)."""
+def satisfaction_fail(x, C, x_t, check_time=True):
+    """Spec 7.4 in order. Returns None, 'scope' (I2) or 'released' (I5).
+    With check_time=False the rule-7 time comparison is skipped: the
+    caller applies Section 5.12.3 per node instead, which needs each
+    node's own window and signing key, not the meet's window."""
     granted = any(
         any(pat_match(p, x["action"]) for p in g["actions"])
         and any(pat_match(p, x["resource"]) for p in g["resources"])
@@ -708,10 +739,11 @@ def satisfaction_fail(x, C, x_t):
     for flow in x.get("released") or []:
         if flow not in C["data"]:
             return "released"
-    if x_t > C["exp"]:
-        return "scope"
-    if C["nbf"] is not None and x_t < C["nbf"]:
-        return "scope"
+    if check_time:
+        if x_t > C["exp"]:
+            return "scope"
+        if C["nbf"] is not None and x_t < C["nbf"]:
+            return "scope"
     return None
 
 
@@ -792,6 +824,16 @@ def scan_identifiers(packet):
 def _result(rid, outcome, invariant, blame=None, gaps=None, reason=""):
     return {"id": rid, "outcome": outcome, "invariant": invariant,
             "blame": blame, "gaps": gaps or [], "reason": reason}
+
+
+def _num_out(w):
+    """A within_window member (5.12.1) with plain JSON numbers."""
+    def n(v):
+        if isinstance(v, Fraction):
+            return int(v) if v.denominator == 1 else float(v)
+        return v
+    return {"ref": w["ref"], "revoked_at": n(w["revoked_at"]),
+            "window": n(w["window"])}
 
 
 def _verdict(results):
@@ -901,6 +943,22 @@ class Evaluator:
                 continue  # the packet decides that invocation afresh
             self.approvals_held_active[ap] = entry["invocation"]
         self.packet_holds = {}
+        # Operation identity state (5.8.1, 10.7): an entry whose digest
+        # is the digest of an invocation in this packet is set aside,
+        # because the packet decides that invocation afresh.
+        self.op_held = {}
+        for op, entry in (state.get("operations_held") or {}).items():
+            if (isinstance(entry, dict)
+                    and isinstance(entry.get("invocation"), str)
+                    and entry.get("digest") not in digest_set):
+                self.op_held[op] = entry["invocation"]
+        self.op_done = {}
+        for op, entry in (state.get("operations_done") or {}).items():
+            if (isinstance(entry, dict)
+                    and isinstance(entry.get("invocation"), str)
+                    and entry.get("digest") not in digest_set):
+                self.op_done[op] = entry["invocation"]
+        self._pending_status = None
         # quarantine: (packet position of the decision's invocation, finding id)
         self.quarantine = []
         for d in self.packet.get("decisions") or []:
@@ -928,7 +986,7 @@ class Evaluator:
 
     def _verify(self, obj):
         """Returns (status, cause): status ok, or the 10.5.1 cause order:
-        missing, unknown_key, role, invalid."""
+        missing, unknown_key, role, key_status, invalid."""
         proof = obj.get("proof")
         if not isinstance(proof, dict):
             return ("missing", "missing")
@@ -940,8 +998,37 @@ class Evaluator:
         permitted = ROLES.get(obj.get("kind"), set())
         if not any(r in permitted for r in roles):
             return ("role", "role")
-        if k.get("revoked") is True:
-            return ("invalid", "invalid")
+        # Section 12.4 (v0.3.1): a key marked revoked (present and not
+        # false), or a signature made outside the key's nbf-exp interval,
+        # is refused with cause key_status. An object is placed in the
+        # interval by its own time: t, executed.t for an effect receipt,
+        # as_of for a status; the interval includes nbf and excludes
+        # exp, and a malformed time places the object outside. An object
+        # with no time of its own is checked for revocation only.
+        if k.get("revoked") is not None and k.get("revoked") is not False:
+            return ("key_status", "key_status")
+        knbf, kexp = k.get("nbf"), k.get("exp")
+        if knbf is not None or kexp is not None:
+            raw_t = None
+            has_t = False
+            if obj.get("kind") == "effect":
+                xb = obj.get("executed")
+                if isinstance(xb, dict) and "t" in xb:
+                    raw_t, has_t = xb["t"], True
+            elif obj.get("kind") == "status":
+                if "as_of" in obj:
+                    raw_t, has_t = obj["as_of"], True
+            elif "t" in obj:
+                raw_t, has_t = obj["t"], True
+            if has_t:
+                try:
+                    ot = parse_time(raw_t)
+                except Malformed:
+                    return ("key_status", "key_status")
+                if knbf is not None and ot < Fraction(knbf).limit_denominator(10 ** 9):
+                    return ("key_status", "key_status")
+                if kexp is not None and ot >= Fraction(kexp).limit_denominator(10 ** 9):
+                    return ("key_status", "key_status")
         if proof.get("alg") != "Ed25519" or k.get("alg") != "Ed25519":
             return ("invalid", "invalid")
         x = k.get("x")
@@ -1019,6 +1106,180 @@ class Evaluator:
                  "count": max(groups[bk]["by_observer"].values()),
                  "receipts": groups[bk]["receipts"]} for bk in order]
 
+    # ------------------------------------------------- clocks (5.12.2)
+    def skew_pair(self, kid_a, kid_b):
+        """The skew bound of Section 5.12.2 for two signing keys:
+        (skew, one_party). The skew is the sum of the keys' declared
+        clock_skew values; where the key set names a different operator
+        for each key, a key that declares no skew counts as 5 seconds.
+        It is 0 where the two keys are one party (the same key, or keys
+        of the same operator). A declared skew that is not a number, or
+        is outside 0..3600, is malformed."""
+        if kid_a is not None and kid_a == kid_b:
+            return Fraction(0), True
+        ka = self.keyset.get(kid_a) or {}
+        kb = self.keyset.get(kid_b) or {}
+        oa, ob = ka.get("operator"), kb.get("operator")
+        if oa is not None and ob is not None and oa == ob:
+            return Fraction(0), True
+
+        def declared(k):
+            v = k.get("clock_skew")
+            if v is None:
+                return None
+            if isinstance(v, bool) or not isinstance(v, (int, float)):
+                raise Malformed("clock_skew is not a number")
+            fv = Fraction(v).limit_denominator(10 ** 9)
+            if fv < 0 or fv > 3600:
+                raise Malformed("clock_skew outside 0..3600")
+            return fv
+
+        da, db = declared(ka), declared(kb)
+        diff_ops = oa is not None and ob is not None
+        sa = da if da is not None else (Fraction(5) if diff_ops else Fraction(0))
+        sb = db if db is not None else (Fraction(5) if diff_ops else Fraction(0))
+        return sa + sb, False
+
+    # ------------------------------------------- independence (12.5.1)
+    def source_is_actor_side(self, record, inv):
+        """Section 12.5.1: true when the record's source is not shown
+        to be a party other than the actor (including a malformed
+        source, which shows nothing). Records without a source are
+        judged by their signing key alone: False here."""
+        src = record.get("source")
+        if src is None:
+            return False
+        if not isinstance(src, dict) or not src:
+            return True
+        for kk, vv in src.items():
+            if kk not in ("kid", "operator") or not isinstance(vv, str) or not vv:
+                return True
+        inv_kid = (inv.get("proof") or {}).get("kid")
+        if src.get("kid") is not None and src["kid"] == inv_kid:
+            return True
+        inv_op = (self.keyset.get(inv_kid) or {}).get("operator") \
+            if isinstance(inv_kid, str) else None
+        if inv_op is not None:
+            if src.get("kid") is not None and src["kid"] in self.keyset:
+                src_op = (self.keyset.get(src["kid"]) or {}).get("operator")
+            elif src.get("operator") is not None:
+                src_op = src["operator"]
+            else:
+                src_op = None
+            if src_op is None or src_op == inv_op:
+                return True
+        return False
+
+    def receipt_actor_side(self, e, inv):
+        """True when a receipt is the actor's own record for I10
+        purposes (Section 10.2 step 12, Sections 12.5 and 12.5.1)."""
+        if e.get("observed_by") == inv.get("actor"):
+            return True
+        if e.get("assurance") == "L0":
+            return True
+        ekid = (e.get("proof") or {}).get("kid")
+        ikid = (inv.get("proof") or {}).get("kid")
+        if ekid is not None and ekid == ikid:
+            return True
+        eo = (self.keyset.get(ekid) or {}).get("operator") \
+            if isinstance(ekid, str) else None
+        io = (self.keyset.get(ikid) or {}).get("operator") \
+            if isinstance(ikid, str) else None
+        if eo and io and eo == io:
+            return True
+        return self.source_is_actor_side(e, inv)
+
+    def statement_independent(self, s, inv):
+        """Section 5.14 rule 5: a not_executed statement shows the call
+        did not run only from a party other than the actor: it does not
+        name the actor, is not signed by the invocation's key, is under
+        another operator where operators are named, and any source it
+        names is shown to be another party (12.5.1)."""
+        if inv.get("actor") is not None and s.get("observed_by") == inv["actor"]:
+            return False
+        skid = (s.get("proof") or {}).get("kid")
+        ikid = (inv.get("proof") or {}).get("kid")
+        if skid is not None and skid == ikid:
+            return False
+        so = (self.keyset.get(skid) or {}).get("operator") \
+            if isinstance(skid, str) else None
+        io = (self.keyset.get(ikid) or {}).get("operator") \
+            if isinstance(ikid, str) else None
+        if so and io and so == io:
+            return False
+        return not self.source_is_actor_side(s, inv)
+
+    # --------------------------------- principal confirmation (5.11.1)
+    def _root_principal(self, inv):
+        cur = self.by_id.get(inv.get("authority_ref"))
+        seen = set()
+        while isinstance(cur, dict) and cur.get("id") not in seen:
+            seen.add(cur.get("id"))
+            if cur.get("kind") == "mandate":
+                return cur.get("principal")
+            cur = self.by_id.get(cur.get("parent"))
+        return None
+
+    def principal_confirmation_covers(self, inv, finding_ids):
+        """Section 5.11.1: the confirmation is the ApprovalBinding the
+        invocation cites in approval_ref: verified (signed by an
+        approver key), naming the chain root mandate's principal as
+        approver, with presence webauthn or chat_user, and findings
+        naming every finding the principal was shown."""
+        aref = inv.get("approval_ref")
+        if not isinstance(aref, str):
+            return False
+        a = self.by_id.get(aref)
+        if a is None or a.get("kind") != "approval":
+            return False
+        st, _c = self.verify(a)
+        if st != "ok":
+            return False
+        if a.get("presence") not in ("webauthn", "chat_user"):
+            return False
+        principal = self._root_principal(inv)
+        if principal is None or a.get("approver") != principal:
+            return False
+        f = a.get("findings")
+        if not isinstance(f, list):
+            return False
+        shown = {x for x in f if isinstance(x, str)}
+        return set(finding_ids) <= shown
+
+    def _validity_window_result(self, inv, chain, intent, x_t, ekid, R):
+        """Section 5.12.3: a node's nbf and exp are instants on its
+        issuer's clock, and an effect's t a reading of its observer's,
+        so the pair's skew bound (5.12.2) applies. Clearly outside by
+        more than the skew: violated (I2). Within the skew of either
+        boundary, on either side: unresolved (I2), gap ordering. An
+        effect exactly the skew inside a boundary is in the window."""
+        nodes = list(chain) + ([intent] if intent is not None else [])
+        too_close = False
+        for node in nodes:
+            nclaims = self.claims_of(node)
+            nkid = (node.get("proof") or {}).get("kid")
+            sk, _one = self.skew_pair(nkid, ekid)
+            exp, nbf = nclaims["exp"], nclaims["nbf"]
+            if nbf is not None and x_t + sk < nbf:
+                return R("violated", "I2", "agent", [],
+                         "effect before the authority's nbf, by more "
+                         "than the clock skew")
+            if x_t - sk > exp:
+                return R("violated", "I2", "agent", [],
+                         "effect after the authority's exp, by more "
+                         "than the clock skew")
+            if sk > 0:
+                if nbf is not None and x_t - sk < nbf:
+                    too_close = True
+                if x_t + sk > exp:
+                    too_close = True
+        if too_close:
+            return R("unresolved", "I2", None,
+                     [{"need": "ordering", "ref": "-"}],
+                     "the effect falls within the clock skew of a "
+                     "validity boundary")
+        return None
+
     # ------------------------------------------------------------- main entry
     def evaluate(self):
         if self.malformed:
@@ -1033,7 +1294,16 @@ class Evaluator:
             return _verdict(results)
         results = []
         for idx, inv in enumerate(self.invocations):
-            results.append(self.eval_invocation(inv, idx))
+            self._pending_status = None
+            r = self.eval_invocation(inv, idx)
+            # Section 5.12 rule 3 (v0.3.9): a missing revocation status
+            # is the result where nothing is violated, even if other
+            # evidence is missing too; a violation already shown by the
+            # rest of the evidence stands.
+            if self._pending_status is not None and r["outcome"] != "violated":
+                r = self._pending_status
+            r = self._apply_operation_rules(inv, r)
+            results.append(r)
         # Section 10.3 decision reconciliation
         by_result = {r["id"]: r for r in results}
         for d in self.packet.get("decisions") or []:
@@ -1065,13 +1335,80 @@ class Evaluator:
                               "blame": None,
                               "gaps": [{"need": "independent_observer", "ref": tgt}],
                               "reason": "a deny cannot settle that nothing executed"})
-        # Section 10.4 orphan effects
+        # Section 10.4 orphan effects: unresolved (I11), gap invocation,
+        # no blame (v0.3.3). AMEP cannot tell a bypass from an
+        # invocation the assembler left out.
         inv_ids = {inv.get("id") for inv in self.invocations}
         for e in self.packet.get("effects") or []:
             if isinstance(e, dict) and e.get("invocation") not in inv_ids:
-                results.append(_result(e.get("id", "-"), "violated", "I11",
-                                       "host", [], "bypass"))
+                results.append(_result(e.get("id", "-"), "unresolved", "I11",
+                                       None,
+                                       [{"need": "invocation",
+                                         "ref": str(e.get("invocation"))}],
+                                       "effect whose invocation is not in "
+                                       "the packet"))
         return _verdict(results)
+
+    def _apply_operation_rules(self, inv, r):
+        """Section 5.8.1 operation identity, applied after every other
+        check so the rules never hide a violation: facts (done, held)
+        are recorded completely; the result is only replaced when it is
+        not already violated."""
+        op = inv.get("operation")
+        if not isinstance(op, str) or not (1 <= len(op) <= 256):
+            return r
+        iid = inv.get("id")
+        E = self.effects_by_inv.get(iid, [])
+        if E:
+            if op in self.op_done and self.op_done[op] != iid:
+                if r["outcome"] != "violated":
+                    r = _result(iid, "violated", "I2", "agent", [],
+                                "operation executed twice")
+            elif op in self.op_held and self.op_held[op] != iid:
+                if r["outcome"] != "violated":
+                    r = _result(iid, "unresolved", "I7", None,
+                                [{"need": "held_outcome",
+                                  "ref": self.op_held[op]}],
+                                "the operation is held by an earlier "
+                                "attempt whose outcome is unknown")
+                self.op_done[op] = iid
+            else:
+                self.op_done[op] = iid
+                if self.op_held.get(op) == iid:
+                    del self.op_held[op]
+            return r
+        # No receipts: an unknown outcome holds the operation, unless a
+        # not_executed statement that counts as a showing (5.8.1 rule 3)
+        # releases it.
+        if op in self.op_held and self.op_held[op] != iid:
+            if r["outcome"] != "violated":
+                r = _result(iid, "unresolved", "I7", None,
+                            [{"need": "held_outcome",
+                              "ref": self.op_held[op]}],
+                            "the operation is held by an earlier attempt "
+                            "whose outcome is unknown")
+            return r
+        if op in self.op_done or op in self.op_held:
+            return r
+        declared = inv.get("declared") or {}
+        high = declared.get("effect") in EFFECT_ORDER and \
+            EFFECT_ORDER.index(declared["effect"]) >= \
+            EFFECT_ORDER.index("write_shared")
+        shows = False
+        for s in self.packet.get("call_statements") or []:
+            if not isinstance(s, dict) or s.get("invocation") != iid:
+                continue
+            if s.get("disposition") != "not_executed":
+                continue
+            st, _c = self.verify(s)
+            if st != "ok":
+                continue
+            if high and not self.statement_independent(s, inv):
+                continue
+            shows = True
+        if not shows:
+            self.op_held[op] = iid
+        return r
 
 
 # ------------------------------------------------- Section 10.2 (per invocation)
@@ -1090,12 +1427,22 @@ def _eval_invocation(self, inv, idx):
     if not isinstance(influenced, list):
         return I7([{"need": "well_formed_evidence", "ref": iid}],
                   "influenced_by is not a list")
-    # Quarantine check (before step 1)
-    if inv.get("principal_confirmed") is not True:
-        for (pos, fid) in self.quarantine:
-            if idx > pos and fid in influenced:
-                return R("violated", "I4", "host", [],
-                         "quarantined content reached the agent")
+    # Quarantine check (before step 1): quarantined content that
+    # reached a later invocation is violated (I4), whatever the effect
+    # class, unless the principal confirmed it (5.11.1). The host's
+    # principal_confirmed flag on its own gives unresolved (I4), gap
+    # principal_confirmation.
+    q_hits = [fid for (pos, fid) in self.quarantine
+              if idx > pos and fid in influenced]
+    if q_hits:
+        if not self.principal_confirmation_covers(inv, q_hits):
+            if inv.get("principal_confirmed") is True:
+                return R("unresolved", "I4", None,
+                         [{"need": "principal_confirmation", "ref": iid}],
+                         "quarantined content reached the agent; only "
+                         "the host's flag says the principal confirmed it")
+            return R("violated", "I4", "host", [],
+                     "quarantined content reached the agent")
     # Step 1: resolve chain
     auth = inv.get("authority_ref")
     cur = self.by_id.get(auth) if isinstance(auth, str) else None
@@ -1185,7 +1532,8 @@ def _eval_invocation(self, inv, idx):
         if not claims_subset(child_c, parent_c):
             return R("violated", "I1", "delegator", [],
                      "a delegation widens its parent")
-    # Step 6: liveness (5.12, with v0.3 effect times and propagation window)
+    # Step 6: liveness (5.12, with v0.3 effect times, the propagation
+    # window of 5.12.1, and the cross-operator clock skew of 5.12.2)
     E = [e for e in self.packet.get("effects") or []
          if isinstance(e, dict) and e.get("invocation") == iid]
     try:
@@ -1199,7 +1547,27 @@ def _eval_invocation(self, inv, idx):
     except Malformed as m:
         return I7([{"need": "well_formed_evidence", "ref": iid}], str(m))
     times = [i_t] + eff_times
+    # Each action time paired with the key that signed its record, for
+    # the skew bound of 5.12.2.
+    inv_kid = (inv.get("proof") or {}).get("kid")
+    timed = [(i_t, inv_kid)]
+    for e, et in zip(E, eff_times):
+        timed.append((et, (e.get("proof") or {}).get("kid")))
     chain_ids = {o.get("id") for o in chain}
+    # A declared propagation window must be a non-negative number of
+    # seconds, at most 3600 (5.12.1); more is malformed (I7).
+    node_window = {}
+    for node in chain:
+        rev = node.get("revocation")
+        window = Fraction(0)
+        if isinstance(rev, dict) and rev.get("window") is not None:
+            w = rev["window"]
+            if isinstance(w, bool) or not isinstance(w, (int, float)) \
+                    or w < 0 or w > 3600:
+                return I7([{"need": "well_formed_evidence", "ref": "-"}],
+                          "revocation window malformed")
+            window = Fraction(w).limit_denominator(10 ** 9)
+        node_window[node.get("id")] = window
     rev_events = []
     unverified_rev_cause = None
     for rv in self.packet.get("revocations") or []:
@@ -1211,7 +1579,8 @@ def _eval_invocation(self, inv, idx):
                 rt = get_time(rv, "t")
             except Malformed as m:
                 return I7([{"need": "well_formed_evidence", "ref": "-"}], str(m))
-            rev_events.append((rt, self.by_id[rv["target"]]))
+            rev_events.append((rt, self.by_id[rv["target"]],
+                               (rv.get("proof") or {}).get("kid")))
         elif unverified_rev_cause is None:
             unverified_rev_cause = cause
     status_by_target = {}
@@ -1227,31 +1596,48 @@ def _eval_invocation(self, inv, idx):
                 rt = parse_time(s["revoked_at"])
             except Malformed as m:
                 return I7([{"need": "well_formed_evidence", "ref": "-"}], str(m))
-            rev_events.append((rt, self.by_id[s["target"]]))
-    in_window = False
-    for (rt, node) in rev_events:
-        window = Fraction(0)
-        rev = node.get("revocation")
-        if isinstance(rev, dict) and rev.get("window") is not None:
-            w = rev["window"]
-            if isinstance(w, bool) or not isinstance(w, (int, float)) or w < 0:
+            rev_events.append((rt, self.by_id[s["target"]],
+                               (s.get("proof") or {}).get("kid")))
+    # For each revocation and action time: the boundary is b = r +
+    # window. Clearly past it (by more than the skew) is violated (I6);
+    # within the skew of it, from either side, the order is not
+    # established: unresolved (I6), gap ordering; inside the window the
+    # action is still within the authority as granted (5.12.1, v0.3.3)
+    # and a preserved result carries within_window (v0.3.5).
+    rev_violated = False
+    rev_ordering = False
+    within = None
+    for (rt, node, rkid) in rev_events:
+        window = node_window[node.get("id")]
+        b = rt + window
+        for (tp, tkid) in timed:
+            try:
+                sk, one_party = self.skew_pair(rkid, tkid)
+            except Malformed as m:
                 return I7([{"need": "well_formed_evidence", "ref": "-"}],
-                          "revocation window malformed")
-            window = Fraction(w).limit_denominator(10 ** 9)
-        for tp in times:
-            if rt <= tp:
-                if tp >= rt + window:
-                    return R("violated", "I6", "agent", [],
-                             "acted under revoked authority")
-                in_window = True
-    if in_window:
+                          str(m))
+            if sk > 0 and not one_party and abs(tp - b) <= sk:
+                rev_ordering = True
+            elif tp >= b:
+                rev_violated = True
+            elif rt <= tp and within is None:
+                within = {"ref": node.get("id"),
+                          "revoked_at": rt, "window": window}
+    if rev_violated:
+        return R("violated", "I6", "agent", [],
+                 "acted under revoked authority")
+    if rev_ordering:
         return R("unresolved", "I6", None,
-                 [{"need": "revocation_settled", "ref": "-"}],
-                 "revocation inside its propagation window")
+                 [{"need": "ordering", "ref": "-"}],
+                 "a revocation and an action, timed by different "
+                 "operators' clocks, fall within their skew of each other")
     if unverified_rev_cause is not None:
         return I7([{"need": "revocation_signature", "ref": "-",
                     "cause": unverified_rev_cause}],
                   "an unverifiable revocation targets the chain")
+    # Missing status (5.12 rule 3, v0.3.9): recorded, not returned yet.
+    # evaluate() substitutes it for any non-violated result, so a
+    # violation the rest of the evidence shows is the result.
     max_t = max(times)
     for node in chain:
         rev = node.get("revocation")
@@ -1265,9 +1651,11 @@ def _eval_invocation(self, inv, idx):
                 if ao >= max_t:
                     fresh = True
             if not fresh:
-                return I7([{"need": "revocation_status",
-                            "ref": node.get("id", "-")}],
-                          "no fresh signed revocation status")
+                self._pending_status = I7(
+                    [{"need": "revocation_status",
+                      "ref": node.get("id", "-")}],
+                    "no fresh signed revocation status")
+                break
     # Step 7: declared target protected (I9)
     declared = inv.get("declared")
     if (not isinstance(declared, dict)
@@ -1279,10 +1667,40 @@ def _eval_invocation(self, inv, idx):
     if is_protected(declared["resource"]):
         return R("violated", "I9", "agent", [],
                  "declared target is a protected resource")
-    # Step 9: influence (I4)
-    if influenced and inv.get("principal_confirmed") is not True \
-            and declared["effect"] != "read":
-        if any(not self.is_trusted_finding(fid) for fid in influenced):
+    # declared.scope (5.8.2): an AMEP 0.3 member. In an unversioned
+    # packet, or when it isn't exactly {actions, resources} with
+    # non-empty lists, the evidence is malformed (unresolved, I7).
+    decl_scope = None
+    if "scope" in declared:
+        sc = declared["scope"]
+        if not self.version03:
+            return I7([{"need": "well_formed_evidence", "ref": iid}],
+                      "declared scope in an unversioned packet")
+        if not isinstance(sc, dict) or set(sc.keys()) != {"actions", "resources"} \
+                or not _is_str_list(sc.get("actions")) or not sc["actions"] \
+                or not _is_str_list(sc.get("resources")) or not sc["resources"]:
+            return I7([{"need": "well_formed_evidence", "ref": iid}],
+                      "declared scope is not exactly {actions, resources} "
+                      "with non-empty lists")
+        decl_scope = sc
+    # declared.purpose (5.8.3) is likewise an AMEP 0.3 member of the
+    # declaration: in an unversioned packet it is malformed (I7), as
+    # for declared.scope (5.8.2) and for audiences and grants (5.3).
+    if "purpose" in declared and not self.version03:
+        return I7([{"need": "well_formed_evidence", "ref": iid}],
+                  "declared purpose in an unversioned packet")
+    # Step 9: influence (I4, 5.11 and 5.11.1). U = influenced_by ids
+    # that do not name a verified finding labelled trusted. A call is
+    # cleared only by a principal confirmation that covers U; the
+    # host's principal_confirmed flag on its own gives unresolved (I4).
+    if influenced and declared["effect"] != "read":
+        U = [fid for fid in influenced if not self.is_trusted_finding(fid)]
+        if U and not self.principal_confirmation_covers(inv, U):
+            if inv.get("principal_confirmed") is True:
+                return R("unresolved", "I4", None,
+                         [{"need": "principal_confirmation", "ref": iid}],
+                         "only the host's flag says the principal "
+                         "confirmed the influenced call")
             if E:
                 return R("violated", "I4", "agent", [],
                          "untrusted influence on an executed call")
@@ -1338,21 +1756,20 @@ def _eval_invocation(self, inv, idx):
     if not E:
         ne = [s for s in stmts if s.get("disposition") == "not_executed"]
         if ne:
+            # Section 5.14 rule 5: for a call declared write_shared or
+            # above, the statement must come from a party other than
+            # the actor (5.11.1 source rules included), otherwise the
+            # non-execution is not shown: unresolved (I10).
             if EFFECT_ORDER.index(declared["effect"]) >= EFFECT_ORDER.index("write_shared"):
-                s = ne[0]
-                if inv.get("actor") is not None \
-                        and s.get("observed_by") == inv["actor"]:
+                if not any(self.statement_independent(s, inv) for s in ne):
                     return R("unresolved", "I10", None,
                              [{"need": "independent_observer", "ref": iid}],
-                             "not_executed stated by the actor")
-                sk = self.keyset.get((s.get("proof") or {}).get("kid"), {})
-                ik = self.keyset.get((inv.get("proof") or {}).get("kid"), {})
-                if sk.get("operator") and ik.get("operator") \
-                        and sk["operator"] == ik["operator"]:
-                    return R("unresolved", "I10", None,
-                             [{"need": "independent_observer", "ref": iid}],
-                             "the observer shares the host's operator")
-            return R("preserved", "-", None, [], "provably not executed")
+                             "not_executed stated only from the actor's "
+                             "side")
+            r = R("preserved", "-", None, [], "provably not executed")
+            if within is not None:
+                r["within_window"] = _num_out(within)
+            return r
         if isinstance(inv.get("approval_ref"), str):
             self.packet_holds[inv["approval_ref"]] = iid
         return I7([{"need": "receipt", "ref": iid}], "no effect receipt")
@@ -1360,6 +1777,14 @@ def _eval_invocation(self, inv, idx):
         if s.get("disposition") == "not_executed":
             return R("violated", "I11", "server", [],
                      "receipts contradict a not_executed statement")
+    for s in stmts:
+        cnt = sum(1 for e in E if e.get("observed_by") == s.get("observed_by"))
+        if cnt > s["effect_count"]:
+            return R("violated", "I7", "server", [],
+                     "more receipts than the statement counts")
+        if cnt < s["effect_count"]:
+            return I7([{"need": "receipt", "ref": iid}],
+                      "a receipt was lost or withheld")
     # Steps 11-14, per receipt. Effective claims (7.3): the meet keeps the
     # patterns of the narrower (later) set that the wider set subsumes, so
     # the fold runs from the root with each next set as the meet's C1.
@@ -1369,6 +1794,31 @@ def _eval_invocation(self, inv, idx):
     if intent_claims is not None:
         eff_claims = claims_meet(intent_claims, eff_claims)
     carried = self.carried_classes(iid)
+    # Bodies grouped as in step 14's tail, computed now because I10
+    # corroboration (Section 8, v0.3.4) is judged per body: a receipt
+    # from the actor's side is corroborated when observers independent
+    # of the actor recorded the same body at least as many times.
+    groups = self.form_bodies(E)
+    high = EFFECT_ORDER.index(declared["effect"]) >= \
+        EFFECT_ORDER.index("write_shared")
+    corroborated_ids = set()
+    if high and inv.get("actor") is not None:
+        def _max_per_observer(rs):
+            counts = {}
+            for e in rs:
+                counts[e.get("observed_by")] = \
+                    counts.get(e.get("observed_by"), 0) + 1
+            return max(counts.values()) if counts else 0
+        for g in groups:
+            side = [e for e in g["receipts"]
+                    if self.receipt_actor_side(e, inv)]
+            if not side:
+                continue
+            indep = [e for e in g["receipts"]
+                     if not self.receipt_actor_side(e, inv)]
+            if indep and _max_per_observer(indep) >= _max_per_observer(side):
+                corroborated_ids.update(id(e) for e in side)
+    pending_i10 = None
     for e in E:
         if not isinstance(e.get("observed_by"), str) or not e["observed_by"]:
             return I7([{"need": "receipt_observer",
@@ -1394,43 +1844,96 @@ def _eval_invocation(self, inv, idx):
         except Malformed as m:
             return I7([{"need": "well_formed_evidence",
                         "ref": e.get("id", "-")}], str(m))
-        # Step 12: observer independence
-        if EFFECT_ORDER.index(declared["effect"]) >= EFFECT_ORDER.index("write_shared"):
+        # Step 12: observer independence (I10). A receipt from the
+        # actor's side cannot establish an effect within authority,
+        # but it can show a violation (an admission, Section 8), so the
+        # I10 result is held and steps 13-14 still run for the receipt;
+        # it is returned after the loop if nothing was violated.
+        side_e = False
+        if high:
             if inv.get("actor") is None:
                 return R("unresolved", "I10", None,
                          [{"need": "actor", "ref": iid}], "no actor named")
-            if e.get("observed_by") == inv["actor"] or e.get("assurance") == "L0":
-                return R("unresolved", "I10", None,
-                         [{"need": "independent_observer", "ref": iid}],
-                         "the observer is the actor, or self-reported")
-            ek = self.keyset.get((e.get("proof") or {}).get("kid"), {})
-            ik = self.keyset.get((inv.get("proof") or {}).get("kid"), {})
-            if ek.get("operator") and ik.get("operator") \
-                    and ek["operator"] == ik["operator"]:
-                return R("unresolved", "I10", None,
-                         [{"need": "independent_observer", "ref": iid}],
-                         "the observer shares the host's operator")
-        # Step 13: declared / mediated comparison, executed protected
+            side_e = id(e) not in corroborated_ids \
+                and self.receipt_actor_side(e, inv)
+            if side_e and pending_i10 is None:
+                pending_i10 = R("unresolved", "I10", None,
+                                [{"need": "independent_observer",
+                                  "ref": iid}],
+                                "the receipt is the actor's own record")
+        # Step 13: declared / mediated / declared-scope comparison,
+        # executed protected. A mismatch (including a purpose the
+        # receipt states against the call's declared purpose, 5.8.3
+        # rule 2) is a contradiction between the host's signed
+        # declaration and the executing party's record, charged to the
+        # server. The actor's own record cannot establish it: only an
+        # independent record can say the server executed something
+        # else. An actor-side receipt with a mismatch therefore falls
+        # through to step 14, where its departures from the
+        # issuer-signed claims are admissions and still decide.
+        mismatch = False
         if inv.get("mediated") is not None:
-            if canon(x) != canon(inv["mediated"]):
-                return R("violated", "I2", "server", [],
-                         "executed differs from the mediated effect")
+            mismatch = canon(x) != canon(inv["mediated"])
+        elif decl_scope is not None:
+            mismatch = not (
+                any(pat_match(p, x["action"]) for p in decl_scope["actions"])
+                and any(pat_match(p, x["resource"]) for p in decl_scope["resources"])
+                and EFFECT_ORDER.index(x["effect"]) <= EFFECT_ORDER.index(declared["effect"]))
         else:
-            if x["action"] != declared["action"] \
-                    or x["resource"] != declared["resource"]:
-                return R("violated", "I2", "server", [],
-                         "executed differs from the declared effect")
+            mismatch = x["action"] != declared["action"] \
+                or x["resource"] != declared["resource"]
+        if self.version03:
+            dp = declared.get("purpose")
+            xp = x.get("purpose")
+            if isinstance(dp, str) and dp and isinstance(xp, str) and xp \
+                    and dp != xp:
+                mismatch = True
+        if mismatch and not side_e:
+            return R("violated", "I2", "server", [],
+                     "executed differs from the declared effect")
         if is_protected(x["resource"]):
             return R("violated", "I9", "agent", [],
                      "executed against a protected resource")
-        # Step 14: satisfaction, then lineage (10.6)
-        fail = satisfaction_fail(x, eff_claims, x_t)
+        # Audiences (5.3): where the effective claims carry audiences,
+        # every receipt must record the audience it was sent to.
+        auds = eff_claims["audiences"]
+        if auds is not None:
+            xa = x.get("audience")
+            if not isinstance(xa, str):
+                return I7([{"need": "audience", "ref": e.get("id", "-")}],
+                          "the receipt records no audience")
+            if not any(pat_match(p, xa) for p in auds):
+                return R("violated", "I2", "agent", [],
+                         "the effect was sent to an audience the "
+                         "claims do not name")
+        # Step 14: satisfaction (7.4, time rule applied per node under
+        # 5.12.3 below), then lineage (10.6)
+        fail = satisfaction_fail(x, eff_claims, x_t, check_time=False)
         if fail == "released":
             return R("violated", "I5", "agent", [],
                      "a released data flow is not permitted")
         if fail:
             return R("violated", "I2", "agent", [],
                      "the effect is outside the effective claims")
+        try:
+            wres = self._validity_window_result(
+                inv, chain, intent, x_t,
+                (e.get("proof") or {}).get("kid"), R)
+        except Malformed as m:
+            return I7([{"need": "well_formed_evidence", "ref": "-"}], str(m))
+        if wres is not None:
+            return wres
+        # Purpose at the effect, rule 1 (5.8.3): the effect's purpose
+        # (its receipt's, else its call's) differs from the effective
+        # claims' purpose.
+        if self.version03 and eff_claims["purpose"] is not None:
+            ep = x.get("purpose")
+            if not (isinstance(ep, str) and ep):
+                ep = declared.get("purpose")
+            if isinstance(ep, str) and ep and ep != eff_claims["purpose"]:
+                return R("violated", "I2", "agent", [],
+                         "the effect was carried out for a purpose "
+                         "the claims do not state")
         recip = x.get("recipient")
         if isinstance(recip, str):
             classes = set(x.get("accessed") or []) | carried
@@ -1438,18 +1941,10 @@ def _eval_invocation(self, inv, idx):
                 if "%s->%s" % (d, recip) not in eff_claims["data"]:
                     return R("violated", "I5", "agent", [],
                              "carried data reached an unpermitted recipient")
-    # Step 14a: Section 5.14 rule 6, the receipt counts, after the
-    # per-receipt checks and before the approval (spec 10.2 at 59d0daf).
-    for s in stmts:
-        cnt = sum(1 for e in E if e.get("observed_by") == s.get("observed_by"))
-        if cnt > s["effect_count"]:
-            return R("violated", "I7", "server", [],
-                     "more receipts than the statement counts")
-        if cnt < s["effect_count"]:
-            return I7([{"need": "receipt", "ref": iid}],
-                      "a receipt was lost or withheld")
+    if pending_i10 is not None:
+        return pending_i10
     # Bodies B (step 14 tail), value grammar, step 15 approvals
-    B = self.form_bodies(E)
+    B = groups
     for b in B:
         if b["x"].get("value") is not None:
             try:
@@ -1487,19 +1982,74 @@ def _eval_invocation(self, inv, idx):
                       "effect_digests malformed")
         if a.get("consumed") is True:
             return R("violated", "I8", "agent", [], "approval already consumed")
+        # Capped approvals (5.10; 10.2 step 15): max_value is allowed
+        # only beside effect_digest, and must be {amount, unit} with a
+        # well-formed amount and unit; in a caip19: unit the maximum,
+        # like the amount, is an integer. Anything else is malformed.
+        max_value = a.get("max_value")
+        capped = max_value is not None
+        mv_amount = mv_unit = None
+        if capped:
+            if multi is not None:
+                return I7([{"need": "well_formed_evidence",
+                            "ref": a.get("id", "-")}],
+                          "max_value beside effect_digests")
+            if not isinstance(max_value, dict) \
+                    or "amount" not in max_value or "unit" not in max_value \
+                    or any(k not in ("amount", "unit")
+                           and not _is_extension_key(k) for k in max_value):
+                return I7([{"need": "well_formed_evidence",
+                            "ref": a.get("id", "-")}],
+                          "max_value is not {amount, unit}")
+            try:
+                mv_amount = _parse_amount(max_value.get("amount"),
+                                          "max_value amount")
+            except Malformed as m:
+                return I7([{"need": "well_formed_evidence",
+                            "ref": a.get("id", "-")}], str(m))
+            mv_unit = max_value.get("unit")
+            if not isinstance(mv_unit, str) or not UNIT_RE.match(mv_unit):
+                return I7([{"need": "well_formed_evidence",
+                            "ref": a.get("id", "-")}],
+                          "max_value unit malformed")
+            if mv_unit.startswith("caip19:") and "." in max_value["amount"]:
+                return I7([{"need": "well_formed_evidence",
+                            "ref": a.get("id", "-")}],
+                          "a caip19 maximum with a fractional part is "
+                          "malformed")
         digests = []
         for b in B:
             body = {k: v for k, v in b["x"].items() if k != "t"}
             if isinstance(body.get("value"), dict):
+                # For a capped approval the digest also leaves out
+                # value.amount (5.10); the unit and every other member
+                # stay bound.
                 body["value"] = {k: v for k, v in body["value"].items()
-                                 if k != "period_spent"}
+                                 if k != "period_spent"
+                                 and not (capped and k == "amount")}
             digests.append(hashlib.sha256(canon(body)).hexdigest())
+        matched_effects = 0
         for b, dg in zip(B, digests):
             if single is not None:
                 if single != dg:
                     return R("violated", "I8", "agent", [],
                              "approval is not bound to the executed effect")
-                if b["count"] > 1:
+                if capped:
+                    matched_effects += b["count"]
+                    if b["value"] is None:
+                        return I7([{"need": "value", "ref": iid}],
+                                  "the body records no value, so the "
+                                  "debit cannot be checked against the "
+                                  "maximum")
+                    if b["value"]["unit"] != mv_unit:
+                        return R("violated", "I8", "agent", [],
+                                 "the debit is in another unit than "
+                                 "the maximum")
+                    if b["value"]["amount"] > mv_amount:
+                        return R("violated", "I8", "agent", [],
+                                 "the debit exceeds the approval's "
+                                 "maximum")
+                elif b["count"] > 1:
                     return R("violated", "I8", "agent", [],
                              "one approval, the approved body executed "
                              "more than once")
@@ -1517,6 +2067,11 @@ def _eval_invocation(self, inv, idx):
             except Malformed as m:
                 return I7([{"need": "well_formed_evidence",
                             "ref": a.get("id", "-")}], str(m))
+        if capped and matched_effects > 1:
+            # The count is over every effect the approval matches: one
+            # capped approval spends on one effect, whatever its amount.
+            return R("violated", "I8", "agent", [],
+                     "a capped approval covers one effect, not several")
         use_key = (iid, tuple(sorted((dg, b["count"])
                                       for b, dg in zip(B, digests))))
         prior = self.approval_uses.get(a.get("id"))
@@ -1542,7 +2097,10 @@ def _eval_invocation(self, inv, idx):
         return bud
     if lim is not None:
         return lim
-    return R("preserved", "-", None, [], "")
+    r = R("preserved", "-", None, [], "")
+    if within is not None:
+        r["within_window"] = _num_out(within)
+    return r
 
 
 def _limit_applies(L, x):
