@@ -53,12 +53,12 @@ now states each of the four points (commit `59d0daf`).
 
 ## Files
 
-- `amep_verify.py` — the verifier and CLI.
-- `run_suite.py` — the runner: drives every vector file under a local
+- `amep_verify.py`: the verifier and CLI.
+- `run_suite.py`: the runner: drives every vector file under a local
   AMEP checkout's `vectors/` directory and writes `results.json`.
-- `test_units.py` — unit checks for the Ed25519 verifier (RFC 8032 test
+- `test_units.py`: unit checks for the Ed25519 verifier (RFC 8032 test
   vector 1) and the JCS canonicalizer (RFC 8785 Appendix B).
-- `results.json` — the per-vector results of record.
+- `results.json`: the per-vector results of record.
 
 ## The report of record
 
