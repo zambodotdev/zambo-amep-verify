@@ -1,5 +1,7 @@
 # zambo-amep-verify
 
+**Free 72-hour trial, live now:** claim your trial key at https://zambo.dev/pricing/#free-trial and run one real job right away (the 72-hour clock starts at your first work call). No card needed. After the trial, a $0.99 Day Pass finishes the day, and $29 covers the month.
+
 An independent implementation of the AMEP evaluation procedure, written by
 Brennan Zambo (Zambo, zambo.dev) from the specification text and the
 published conformance vectors alone, without reading either of AMEP's
